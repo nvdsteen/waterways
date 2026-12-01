@@ -1,0 +1,33 @@
+wfs:
+  url: https://geo.api.vlaanderen.be/GRB/wfs
+  version: "2.0.0"
+  wtz_typename: "GRB:WTZ"     # as shown in QGIS identify results
+  wlas_typename: "GRB:WLAS"   # check against GetCapabilities if the request fails
+  output_format: application/json
+  srs: EPSG:31370             # native CRS of GRB, metric
+  page_size: 5000             # the server may cap this lower; paging handles that
+  sort_by: null               # e.g. "OIDN" if paging returns duplicates/gaps
+  timeout_s: 180
+  server_side_filter: true    # filter CATC on the server (fewer bytes); always re-checked locally
+
+area:
+  bbox: null                  # [minx, miny, maxx, maxy] in EPSG:31370; null = all of Flanders
+
+selection:
+  catc_values: [0]            # 0 = bevaarbaar
+  min_overlap_m: 10           # WLAS line length inside a WTZ polygon needed to keep it
+  width_fallback:
+    enabled: true             # keeps wide water bodies without a CATC=0 segment (e.g. docks)
+    min_area_m2: 10000        # cheap prefilter, applied before the width test
+    min_width_m: 20           # largest inscribed circle diameter must be >= this
+    simplify_m: 1.0           # simplify before the width test only (speed); 0 = off
+
+output:
+  path: resources/water_exceptions.gpkg   # relative to where you run the script
+  force: false                # true = re-download even if the file exists
+  target_crs: EPSG:4326       # extra layer for the QC tool
+  max_transform_accuracy_m: 5 # refuse transformations worse than this (e.g. ballpark)
+  layers:
+    wtz_native: wtz_navigable_31370
+    wtz_target: wtz_navigable_4326
+    wlas_native: wlas_navigable_31370
