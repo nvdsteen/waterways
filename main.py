@@ -1,20 +1,31 @@
-"""Build a GeoPackage of navigable water polygons (GRB WTZ) for the QC land check.
+"""Build GeoPackages of water polygons for the QC land check, one file per source.
 
-WTZ polygons are kept when a WLAS segment with CATC in `selection.catc_values`
-(0 = bevaarbaar) runs through them for at least `min_overlap_m`. Optionally,
-wide water bodies without such a segment (e.g. harbour docks) are added by a
-width/area test. Runs once: skipped when the output exists unless output.force.
+Sources (pick with `sources` in the config):
+
+flanders: GRB WTZ polygons are kept when a WLAS segment with CATC in
+  `selection.catc_values` (0 = bevaarbaar) runs through them for at least
+  `min_overlap_m`. Optionally, wide water bodies without such a segment (e.g.
+  harbour docks) are added by a width/area test. Configured under `flanders`.
+netherlands: polygons from the KRW surface water bodies file (INSPIRE GML,
+  PDOK), optionally filtered with an OGR SQL `where`. Configured under
+  `netherlands`.
+
+Each source runs once: skipped when its output exists unless its output.force.
+Source and licence information from `<source>.output.metadata` is stored in
+the GeoPackage metadata (GDAL metadata items, gpkg_contents.description).
 """
 
 import io
 import logging
 import time
+from datetime import datetime, timezone
 from pathlib import Path
 
 import geopandas as gpd
 import hydra
 import numpy as np
 import pandas as pd
+import pyogrio
 import requests
 import shapely
 from hydra.utils import to_absolute_path
@@ -118,6 +129,24 @@ def select_by_width(wtz, exclude, min_area_m2, min_width_m, simplify_m) -> pd.In
     return cand.index[~shapely.is_empty(core)]
 
 
+def connected_to(wtz, seeds, candidates, max_gap_m) -> pd.Index:
+    """Candidates linked to the seed polygons, directly or via other candidates.
+
+    Grows outward from the seeds: docks touching a canal, then docks touching
+    those docks, etc. Isolated water bodies (ponds, lakes) are never reached.
+    """
+    added, frontier, remaining = pd.Index([]), pd.Index(seeds), pd.Index(candidates)
+    while len(frontier) and len(remaining):
+        pairs = gpd.sjoin(
+            wtz.loc[remaining, ["geometry"]], wtz.loc[frontier, ["geometry"]],
+            predicate="dwithin", distance=max_gap_m,
+        )
+        frontier = pairs.index.unique()
+        added = added.union(frontier)
+        remaining = remaining.difference(frontier)
+    return added
+
+
 def best_transformer(src, dst, max_accuracy_m):
     """Most accurate available operation; refuses ballpark or worse than max_accuracy_m."""
     tg = TransformerGroup(src, dst, always_xy=True)
@@ -144,14 +173,36 @@ def reproject(gdf, dst, max_accuracy_m):
     return out.set_crs(CRS.from_user_input(dst), allow_override=True)
 
 
-@hydra.main(config_path="conf", config_name="config", version_base="1.3")
-def main(cfg: DictConfig) -> None:
+def metadata_kwargs(meta, **extra) -> dict:
+    """to_file() kwargs that store source/licence info in the GeoPackage.
+
+    Items go into gpkg_metadata as GDAL metadata (dataset and layer level; shown
+    by `ogrinfo`), and SOURCE + LICENSE also into gpkg_contents.description. No metadata configured = plain to_file() call.
+    """
+    if not meta:
+        return {}
+    items = {str(k).upper(): str(v) for k, v in meta.items() if v not in (None, "")}
+    items.update({k.upper(): str(v) for k, v in extra.items() if v is not None})
+    desc = " | ".join(items[k] for k in ("SOURCE", "LICENSE") if k in items)
+    kw = {"engine": "pyogrio", "dataset_metadata": items, "layer_metadata": items}
+    if desc:
+        kw["layer_options"] = {"DESCRIPTION": desc}
+    return kw
+
+
+def now_utc() -> str:
+    return datetime.now(timezone.utc).isoformat(timespec="seconds")
+
+
+def build_flanders(cfg: DictConfig) -> None:
+    """cfg = the `flanders` section of the config."""
     out_path = Path(to_absolute_path(cfg.output.path))
     if out_path.exists() and not cfg.output.force:
-        log.info("%s exists; nothing to do (set output.force=true to rebuild).", out_path)
+        log.info("%s exists; nothing to do (set flanders.output.force=true to rebuild).", out_path)
         return
 
     t0 = time.perf_counter()
+    retrieved = now_utc()
     wlas = fetch_layer(cfg, cfg.wfs.wlas_typename, catc_values=list(cfg.selection.catc_values))
     wtz = fetch_layer(cfg, cfg.wfs.wtz_typename)
     log.info("Downloaded %d WLAS, %d WTZ in %.0f s", len(wlas), len(wtz), time.perf_counter() - t0)
@@ -166,6 +217,10 @@ def main(cfg: DictConfig) -> None:
     if wf.enabled:
         t1 = time.perf_counter()
         wide = select_by_width(wtz, keep, wf.min_area_m2, wf.min_width_m, wf.simplify_m)
+        if wf.connected_only:
+            n = len(wide)
+            wide = connected_to(wtz, keep, wide, wf.max_gap_m)
+            log.info("Width fallback: %d of %d wide polygons connected to navigable water", len(wide), n)
         wtz.loc[wide, "selection"] = "width"
         log.info("WTZ added by width fallback: %d (%.1f s)", len(wide), time.perf_counter() - t1)
 
@@ -175,14 +230,135 @@ def main(cfg: DictConfig) -> None:
     out_path.parent.mkdir(parents=True, exist_ok=True)
     tmp = out_path.with_suffix(".tmp.gpkg")
     tmp.unlink(missing_ok=True)
+    mkw = metadata_kwargs(cfg.output.get("metadata"), retrieved=retrieved, url=cfg.wfs.url)
+    # Each layer is optional: leave it out of output.layers (or set it to null) to skip it.
     L = cfg.output.layers
-    result.to_file(tmp, layer=L.wtz_native, driver="GPKG")
-    wlas.to_file(tmp, layer=L.wlas_native, driver="GPKG")
-    reproject(result, cfg.output.target_crs, cfg.output.max_transform_accuracy_m).to_file(
-        tmp, layer=L.wtz_target, driver="GPKG"
-    )
+    written = []
+    if L.get("wtz_native"):
+        result.to_file(tmp, layer=L.wtz_native, driver="GPKG", **mkw)
+        written.append(L.wtz_native)
+    if L.get("wlas_native"):
+        wlas.to_file(tmp, layer=L.wlas_native, driver="GPKG", **mkw)
+        written.append(L.wlas_native)
+    if L.get("wtz_target"):
+        reproject(result, cfg.output.target_crs, cfg.output.max_transform_accuracy_m).to_file(
+            tmp, layer=L.wtz_target, driver="GPKG", **mkw
+        )
+        written.append(L.wtz_target)
+    if not written:
+        raise ValueError("output.layers names no layer to write")
+    log.info("Layers written: %s", ", ".join(written))
     tmp.replace(out_path)
     log.info("Wrote %d polygons to %s in %.0f s total", len(result), out_path, time.perf_counter() - t0)
+
+
+def download(url: str, dest: Path, timeout_s: float) -> None:
+    """Stream url to dest via a .part file, so a broken download is never reused."""
+    dest.parent.mkdir(parents=True, exist_ok=True)
+    part = dest.with_name(dest.name + ".part")
+    log.info("Downloading %s", url)
+    with requests.get(url, stream=True, timeout=timeout_s) as r:
+        r.raise_for_status()
+        with open(part, "wb") as f:
+            for chunk in r.iter_content(chunk_size=1 << 20):
+                f.write(chunk)
+    part.replace(dest)
+    # GDAL caches the GML schema in a .gfs file next to the GML; a stale one can hide fields.
+    dest.with_suffix(".gfs").unlink(missing_ok=True)
+    log.info("Saved %s (%.1f MB)", dest, dest.stat().st_size / 1e6)
+
+
+def flatten_lists(gdf: gpd.GeoDataFrame) -> gpd.GeoDataFrame:
+    """GML can yield list-valued fields (repeated elements); GeoPackage cannot store lists."""
+    for col in gdf.columns.drop(gdf.geometry.name):
+        if gdf[col].dtype == object and gdf[col].map(lambda v: isinstance(v, (list, tuple, np.ndarray))).any():
+            gdf[col] = gdf[col].map(
+                lambda v: "; ".join(map(str, v)) if isinstance(v, (list, tuple, np.ndarray)) else v
+            )
+    return gdf
+
+
+def build_netherlands(nl: DictConfig) -> None:
+    """nl = the `netherlands` section of the config."""
+    out_path = Path(to_absolute_path(nl.output.path))
+    if out_path.exists() and not nl.output.force:
+        log.info("%s exists; nothing to do (set netherlands.output.force=true to rebuild).", out_path)
+        return
+
+    t0 = time.perf_counter()
+    src = Path(to_absolute_path(nl.local_path))
+    if nl.url and (nl.output.force or not src.exists()):
+        download(nl.url, src, nl.timeout_s)
+    elif src.exists():
+        log.info("Using local copy %s (re-downloaded only with netherlands.output.force=true)", src)
+    else:
+        raise FileNotFoundError(f"{src} does not exist and netherlands.url is not set")
+    retrieved = datetime.fromtimestamp(src.stat().st_mtime, timezone.utc).isoformat(timespec="seconds")
+
+    log.info("Layers in %s: %s", src.name, [tuple(x) for x in pyogrio.list_layers(src)])
+    gdf = gpd.read_file(
+        src,
+        engine="pyogrio",
+        layer=nl.layer,
+        where=nl.where,
+        bbox=tuple(nl.bbox) if nl.bbox is not None else None,
+        **dict(nl.get("read_options") or {}),
+    )
+    log.info("Read %d features; columns: %s", len(gdf), ", ".join(map(str, gdf.columns)))
+    if gdf.crs is None:
+        if not nl.source_crs:
+            raise ValueError(f"{src} has no CRS; set netherlands.source_crs")
+        gdf = gdf.set_crs(nl.source_crs)
+    elif nl.source_crs:
+        gdf = gdf.set_crs(nl.source_crs, allow_override=True)
+    log.info("Source CRS: %s", gdf.crs.to_string())
+
+    gdf = gdf[gdf.geometry.notna() & ~gdf.geometry.is_empty]
+    if nl.polygons_only:
+        is_poly = gdf.geom_type.isin(["Polygon", "MultiPolygon"])
+        if (~is_poly).any():
+            log.info("Dropping non-polygon features: %s", gdf.loc[~is_poly].geom_type.value_counts().to_dict())
+        gdf = gdf[is_poly]
+    if gdf.empty:
+        raise RuntimeError("No features left for netherlands; check layer/where/bbox.")
+    result = flatten_lists(gdf.copy())
+
+    out_path.parent.mkdir(parents=True, exist_ok=True)
+    tmp = out_path.with_suffix(".tmp.gpkg")
+    tmp.unlink(missing_ok=True)
+    mkw = metadata_kwargs(nl.output.get("metadata"), retrieved=retrieved, url=nl.url)
+    # Each layer is optional: leave it out of netherlands.output.layers (or set it to null) to skip it.
+    L = nl.output.layers
+    written = []
+    if L.get("native"):
+        result.to_file(tmp, layer=L.native, driver="GPKG", **mkw)
+        written.append(L.native)
+    if L.get("target"):
+        reproject(result, nl.output.target_crs, nl.output.max_transform_accuracy_m).to_file(
+            tmp, layer=L.target, driver="GPKG", **mkw
+        )
+        written.append(L.target)
+    if not written:
+        raise ValueError("netherlands.output.layers names no layer to write")
+    log.info("Layers written: %s", ", ".join(written))
+    tmp.replace(out_path)
+    log.info("Wrote %d polygons to %s in %.0f s total", len(result), out_path, time.perf_counter() - t0)
+
+
+BUILDERS = {"flanders": build_flanders, "netherlands": build_netherlands}
+
+
+@hydra.main(config_path="conf", config_name="config", version_base="1.3")
+def main(cfg: DictConfig) -> None:
+    sources = list(cfg.get("sources") or ["flanders"])
+    unknown = [s for s in sources if s not in BUILDERS]
+    if unknown:
+        raise ValueError(f"Unknown source(s) {unknown}; choose from {list(BUILDERS)}")
+    for name in sources:
+        log.info("=== %s ===", name)
+        if name not in cfg:
+            raise ValueError(f"Source {name!r} is listed in `sources` but has no `{name}:` section")
+        BUILDERS[name](cfg[name])
 
 
 if __name__ == "__main__":

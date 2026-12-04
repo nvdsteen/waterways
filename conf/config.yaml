@@ -1,33 +1,86 @@
-wfs:
-  url: https://geo.api.vlaanderen.be/GRB/wfs
-  version: "2.0.0"
-  wtz_typename: "GRB:WTZ"     # as shown in QGIS identify results
-  wlas_typename: "GRB:WLAS"   # check against GetCapabilities if the request fails
-  output_format: application/json
-  srs: EPSG:31370             # native CRS of GRB, metric
-  page_size: 5000             # the server may cap this lower; paging handles that
-  sort_by: null               # e.g. "OIDN" if paging returns duplicates/gaps
-  timeout_s: 180
-  server_side_filter: true    # filter CATC on the server (fewer bytes); always re-checked locally
+# Sources to build; each has its own section below and writes its own GeoPackage.
+# Override e.g. with sources=[netherlands]
+sources: [flanders, netherlands]
 
-area:
-  bbox: null                  # [minx, miny, maxx, maxy] in EPSG:31370; null = all of Flanders
+# ---------------------------------------------------------------------------
+# flanders: GRB navigable water (WTZ polygons selected via WLAS CATC)
+# ---------------------------------------------------------------------------
+flanders:
+  wfs:
+    url: https://geo.api.vlaanderen.be/GRB/wfs
+    version: "2.0.0"
+    wtz_typename: "GRB:WTZ"     # as shown in QGIS identify results
+    wlas_typename: "GRB:WLAS"   # check against GetCapabilities if the request fails
+    output_format: application/json
+    srs: EPSG:31370             # native CRS of GRB, metric
+    page_size: 5000             # the server may cap this lower; paging handles that
+    sort_by: null               # e.g. "OIDN" if paging returns duplicates/gaps
+    timeout_s: 180
+    server_side_filter: true    # filter CATC on the server (fewer bytes); always re-checked locally
 
-selection:
-  catc_values: [0]            # 0 = bevaarbaar
-  min_overlap_m: 10           # WLAS line length inside a WTZ polygon needed to keep it
-  width_fallback:
-    enabled: true             # keeps wide water bodies without a CATC=0 segment (e.g. docks)
-    min_area_m2: 10000        # cheap prefilter, applied before the width test
-    min_width_m: 20           # largest inscribed circle diameter must be >= this
-    simplify_m: 1.0           # simplify before the width test only (speed); 0 = off
+  area:
+    bbox: null                  # [minx, miny, maxx, maxy] in EPSG:31370; null = all of Flanders
 
-output:
-  path: resources/water_exceptions.gpkg   # relative to where you run the script
-  force: false                # true = re-download even if the file exists
-  target_crs: EPSG:4326       # extra layer for the QC tool
-  max_transform_accuracy_m: 5 # refuse transformations worse than this (e.g. ballpark)
-  layers:
-    wtz_native: wtz_navigable_31370
-    wtz_target: wtz_navigable_4326
-    wlas_native: wlas_navigable_31370
+  selection:
+    catc_values: [0]            # 0 = bevaarbaar
+    min_overlap_m: 10           # WLAS line length inside a WTZ polygon needed to keep it
+    width_fallback:
+      enabled: true             # keeps wide water bodies without a CATC=0 segment (e.g. docks)
+      min_area_m2: 10000        # cheap prefilter, applied before the width test
+      min_width_m: 20           # largest inscribed circle diameter must be >= this
+      simplify_m: 1.0           # simplify before the width test only (speed); 0 = off
+      connected_only: true      # only keep wide polygons linked to CATC water (drops ponds/lakes)
+      max_gap_m: 5              # max distance between polygons to count as connected (locks, gaps)
+
+  output:
+    path: resources/water_exceptions.gpkg   # relative to where you run the script
+    force: false                # true = re-download even if the file exists
+    target_crs: EPSG:4326       # extra layer for the QC tool
+    max_transform_accuracy_m: 1 # refuse transformations worse than this (e.g. ballpark)
+    layers:
+      # wtz_native: wtz_navigable_31370
+      wtz_target: wtz_navigable_4326
+      # wlas_native: wlas_navigable_31370
+    metadata:                   # stored in the GeoPackage; remove the block to write none
+      title: GRB WTZ - navigable water (QC land check)
+      source: "Bron: Grootschalig Referentie Bestand Vlaanderen, Digitaal Vlaanderen"
+      license: Gratis open data licentie Vlaanderen v1.02
+      license_url: https://www.vlaanderen.be/digitaal-vlaanderen/onze-diensten-en-platformen/basiskaart-vlaanderen-grb/grb-downloaden-bestellen
+      owner: Digitaal Vlaanderen
+      processing: WTZ polygons crossed by WLAS CATC=0 segments, plus connected wide water (width fallback)
+      # url (the WFS) and retrieved (UTC download time) are added automatically
+
+# ---------------------------------------------------------------------------
+# netherlands: KRW surface water bodies (INSPIRE harmonised), PDOK
+# ---------------------------------------------------------------------------
+netherlands:
+  url: https://service.pdok.nl/ihw/krw-oppervlaktewaterlichamen-geharmoniseerd/atom/downloads/INSPIRESurfaceWaterBody.gml
+  local_path: resources/downloads/INSPIRESurfaceWaterBody.gml  # downloaded copy; reused unless output.force
+                              # (url: null = only use this local file)
+  timeout_s: 600
+  # The file holds INSPIRE AM ManagementRestrictionOrRegulationZone features in
+  # EPSG:4258 (GDAL handles the lat/lon axis order). Useful columns after reading:
+  #   text       = water body name   (name|GeographicalName|spelling|SpellingOfName|text)
+  #   identifier = EU water body code (thematicId|ThematicIdentifier|identifier)
+  layer: null                 # GML layer to read; null = first (the log lists all layers)
+  where: null                 # OGR SQL filter, e.g. "text = 'Westerschelde'"; null = all
+  bbox: [2.766, 51.165, 4.680, 51.851]                  # [minx, miny, maxx, maxy] in lon/lat (EPSG:4258); null = everything
+  source_crs: null            # only if the file has no (or a wrong) CRS
+  read_options:               # GDAL GML open options
+    DOWNLOAD_SCHEMA: "NO"     # don't fetch the INSPIRE XSDs; read fields from the data (tested this way)
+  polygons_only: true         # drop line features (rivers are MultiCurves in this dataset)
+  output:
+    path: resources/water_nl_krw.gpkg
+    force: false              # true = re-download and rebuild
+    target_crs: EPSG:4326
+    max_transform_accuracy_m: 1
+    layers:
+      # native: krw_waterbodies_4258
+      target: krw_waterbodies_4326
+    metadata:
+      title: KRW oppervlaktewaterlichamen (INSPIRE geharmoniseerd) - polygons
+      source: "Bron: KRW Oppervlaktewaterlichamen (INSPIRE geharmoniseerd), Informatiehuis Water, via PDOK"
+      license: Publiek domein
+      license_url: https://data.overheid.nl/dataset/54046-krw-oppervlaktewaterlichamen--inspire-geharmoniseerd-
+      owner: Informatiehuis Water
+      # url and retrieved (UTC time of the local copy) are added automatically
