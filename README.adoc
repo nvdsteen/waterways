@@ -1,0 +1,157 @@
+= waterways
+:showtitle:
+:icons: font
+ifndef::env-github[]
+:toc: left
+endif::[]
+
+Builds GeoPackages with reference water polygons for the
+https://github.com/naturalsciences/qualityAssuranceTool[quality assurance tool].
+Vessel positions inside these polygons (docks, canals, estuaries) are not flagged as _land_ by its location checks.
+
+Each source is written to its own GeoPackage, with source and licence information stored in the file's metadata.
+
+== Output
+
+[cols="2,2,1,4"]
+|===
+|File |Layer |CRS |Content
+
+|`water_exceptions.gpkg`
+|`wtz_navigable_4326`
+|EPSG:4326
+|Flanders: navigable water polygons from the GRB
+
+|`water_nl_krw.gpkg`
+|`krw_waterbodies_4326`
+|EPSG:4326
+|Netherlands: KRW surface water body polygons
+|===
+
+Layers in the native CRS of each source can be switched on in the config (`flanders.output.layers`, `netherlands.output.layers`).
+
+Ready-made files are published on the https://github.com/nvdsteen/waterways/releases[releases] (see <<releases,Releases>>).
+
+[[data-sources]]
+== Data sources
+
+=== Flanders: GRB (Grootschalig Referentie Bestand)
+
+Source:: Digitaal Vlaanderen, GRB WFS (`https://geo.api.vlaanderen.be/GRB/wfs`), layers `GRB:WTZ` (water surface polygons) and `GRB:WLAS` (watercourse axes).
+Licence:: https://www.vlaanderen.be/digitaal-vlaanderen/onze-diensten-en-platformen/basiskaart-vlaanderen-grb/grb-downloaden-bestellen[Gratis open data licentie Vlaanderen v1.02].
+Required attribution:: *Bron: Grootschalig Referentie Bestand Vlaanderen, Digitaal Vlaanderen*
++
+This attribution must accompany every reuse of the data or of files derived from it: published files, maps, screenshots and reports.
+
+Processing::
+. A WTZ polygon is kept when a WLAS segment with `CATC` in `flanders.selection.catc_values` (default `0`, _bevaarbaar_) runs through it for at least `min_overlap_m` (default 10 m).
+. Width fallback (optional): wide polygons without such a segment (e.g. harbour docks) are added when they have an area of at least `min_area_m2` (default 1 ha) and a width of at least `min_width_m` (default 20 m, largest inscribed circle).
+. With `connected_only`, those wide polygons are only kept when they are connected, directly or through other wide polygons, to the polygons of step 1 (gaps up to `max_gap_m`, e.g. locks). Isolated ponds and lakes are dropped.
+. Reprojection from EPSG:31370 to EPSG:4326; transformations less accurate than `max_transform_accuracy_m` (default 1 m) are refused.
+
+=== Netherlands: KRW surface water bodies
+
+Source:: KRW Oppervlaktewaterlichamen (INSPIRE geharmoniseerd), Informatiehuis Water, distributed by PDOK:
+`https://service.pdok.nl/ihw/krw-oppervlaktewaterlichamen-geharmoniseerd/atom/downloads/INSPIRESurfaceWaterBody.gml`
+Licence:: Public domain (_Publiek domein_), see https://data.overheid.nl/dataset/54046-krw-oppervlaktewaterlichamen--inspire-geharmoniseerd-[data.overheid.nl].
+Attribution:: Not required. Recommended: _KRW Oppervlaktewaterlichamen, Informatiehuis Water, via PDOK_.
+
+Processing::
+. The GML is downloaded to `resources/downloads/` and reused on later runs (unless `netherlands.output.force=true`).
+. Only polygons are kept; water bodies stored as lines (mostly rivers) are dropped (`polygons_only`).
+. Optional selection with `where` (OGR SQL on the attributes) or `bbox` (lon/lat, EPSG:4258). Both keep whole features: a water body that touches the box is kept completely.
+. Reprojection from EPSG:4258 (ETRS89) to EPSG:4326.
+
+Useful attributes:: `text` (water body name), `identifier` (EU water body code, e.g. `NL02L1`).
+
+[NOTE]
+====
+These are _administrative_ water bodies under the Water Framework Directive (KRW/WFD), not detailed topographic water surfaces.
+They range from canals and lakes to whole estuaries, the Wadden Sea and coastal waters, and are not selected on navigability.
+They are therefore not directly comparable with the Flemish polygons.
+====
+
+== Metadata in the GeoPackages
+
+Source, licence, licence URL, owner, processing description, source URL and the UTC retrieval time are stored in each GeoPackage as GDAL metadata (table `gpkg_metadata`).
+Source and licence are also in the layer description (`gpkg_contents.description`).
+
+[source,bash]
+----
+ogrinfo -so resources/water_nl_krw.gpkg krw_waterbodies_4326
+----
+
+or, without GDAL tools:
+
+[source,python]
+----
+import pyogrio
+print(pyogrio.read_info("resources/water_nl_krw.gpkg", layer="krw_waterbodies_4326")["layer_metadata"])
+----
+
+The text is configured in `<source>.output.metadata` in `conf/config.yaml`.
+
+TIP: QGIS may create a `*.gpkg.aux.xml` file next to a GeoPackage.
+It is not needed and should not be published.
+
+== Usage
+
+=== Requirements
+
+Python 3.12 and the packages in `requirements.txt` (`hydra-core`, `geopandas` with `pyogrio`, `shapely`, `requests`).
+Network access to `geo.api.vlaanderen.be` and `service.pdok.nl`.
+
+=== Running
+
+The configuration is done with https://hydra.cc[hydra] in `conf/config.yaml`; every value can be overridden on the command line.
+
+[source,bash]
+----
+python main.py                                  # build all sources in `sources`
+python main.py "sources=[netherlands]"          # one source only
+python main.py flanders.output.force=true       # rebuild although the file exists
+python main.py "netherlands.where=\"text = 'Westerschelde'\""
+python main.py "netherlands.bbox=[3.60, 51.20, 4.30, 51.47]"
+----
+
+Each source is built once: when its output file exists, it is skipped unless `<source>.output.force=true`.
+Output paths are relative to the folder the script is started from.
+
+=== Adding a source
+
+. Write a `build_<name>(section)` function in `main.py`.
+. Add it to `BUILDERS`.
+. Add a `<name>:` section to `conf/config.yaml` and the name to `sources`.
+
+[[releases]]
+== Releases
+
+The GeoPackages are published as release assets, one release per data version, with a date tag:
+
+[source,bash]
+----
+TAG=data-$(date +%Y-%m-%d)
+gh release create "$TAG" \
+  resources/water_exceptions.gpkg \
+  resources/water_nl_krw.gpkg \
+  --title "Water polygons $TAG" \
+  --notes "Flanders: Bron: Grootschalig Referentie Bestand Vlaanderen, Digitaal Vlaanderen (Gratis open data licentie Vlaanderen v1.02).
+Netherlands: KRW Oppervlaktewaterlichamen (INSPIRE geharmoniseerd), Informatiehuis Water via PDOK (publiek domein)."
+----
+
+Only the `.gpkg` files are published: not the downloaded GML, not `*.aux.xml` files.
+
+Download a specific version:
+
+----
+https://github.com/nvdsteen/waterways/releases/download/<tag>/water_nl_krw.gpkg
+----
+
+The quality assurance tool downloads missing files itself from the release set in its config (`resources.release`); pin a tag there rather than `latest`.
+
+== License
+
+The code in this repository is licensed under the Apache License 2.0: see link:LICENSE[LICENSE].
+
+This licence applies to the code only.
+The data in the GeoPackages remains under the licence of its source (see <<data-sources,Data sources>>).
